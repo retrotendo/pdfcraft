@@ -1,0 +1,7 @@
+[
+  {"tool": "doc_open", "args": {"path": "etikett.pdf"}},
+  {"tool": "text_prepare", "args": {"doc": 1, "page": 1}},
+  {"tool": "text_edit", "args": {"doc": 1, "page": 1, "paragraph": 1, "text": "Beispielweg 2"}},
+  {"tool": "text_lines", "args": {"doc": 1, "page": 1}},
+  {"tool": "doc_info", "args": {"doc": 1}}
+]

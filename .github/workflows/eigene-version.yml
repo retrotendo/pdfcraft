@@ -1,0 +1,169 @@
+name: Eigene PdfCraft-Version bauen
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "PdfCraft-Version, z. B. 0.23.2 (leer: die neueste)"
+        type: string
+        default: ""
+      neu:
+        description: "Auch bauen, wenn es diese Version hier schon gibt"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "37 4 * * *"
+  push:
+    branches: [eigene-version]
+    paths: [".github/workflows/eigene-version.yml", "patches/**", "pruefung/**"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: eigene-version
+
+env:
+  ORIGINAL: storytold/pdfcraft
+  FORK: ${{ github.repository }}
+  GH_TOKEN: ${{ github.token }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bauen:
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - name: Git einstellen
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Version bestimmen
+        id: version
+        env:
+          WUNSCH: ${{ inputs.version }}
+          NEU: ${{ inputs.neu || github.event_name == 'push' }}
+        run: |
+          v=${WUNSCH#v}
+          [ -n "$v" ] || v=$(gh release view -R "$ORIGINAL" --json tagName --jq '.tagName | ltrimstr("v")')
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Keine gültige Version: $v"; exit 1; }
+          echo "v=$v" >>"$GITHUB_OUTPUT"
+          if [ "$NEU" != true ] && gh release view "pdfcraft-$v" -R "$FORK" >/dev/null 2>&1; then
+            echo "PdfCraft $v gibt es hier schon." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "weiter=nein" >>"$GITHUB_OUTPUT"
+          else
+            echo "weiter=ja" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Prüfen, ob das Original die Korrektur schon enthält
+        id: original
+        if: steps.version.outputs.weiter == 'ja'
+        env:
+          V: ${{ steps.version.outputs.v }}
+        run: |
+          mkdir "$RUNNER_TEMP/original"
+          gh release download "v$V" -R "$ORIGINAL" -p "pdfcraft-$V-windows-x64-portable.zip" -O "$RUNNER_TEMP/original.zip"
+          7z x -y -o"$RUNNER_TEMP/original" "$RUNNER_TEMP/original.zip" >/dev/null
+          cli=$(find "$RUNNER_TEMP/original" -name pdfcraft-cli.exe | head -1)
+          geht=$(python pruefung/pruefe.py "$cli" | tr -d '\r')
+          echo "Korrektur im Original $V enthalten: $geht" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "geht=$geht" >>"$GITHUB_OUTPUT"
+
+      - name: Auf das Original verweisen
+        if: steps.original.outputs.geht == 'ja'
+        env:
+          V: ${{ steps.version.outputs.v }}
+        run: |
+          cat >notiz.md <<TEXT
+          Das offizielle PdfCraft $V enthält die Korrektur jetzt selbst. Eine eigene Version ist nicht mehr nötig.
+
+          Installier einfach die offizielle Version: https://github.com/$ORIGINAL/releases/tag/v$V
+          TEXT
+          gh release view "pdfcraft-$V" -R "$FORK" >/dev/null 2>&1 ||
+            gh release create "pdfcraft-$V" -R "$FORK" --target "$GITHUB_SHA" --title "PdfCraft $V: bitte das Original nehmen" --notes-file notiz.md
+
+      - name: Quelltext holen
+        if: steps.original.outputs.geht == 'nein'
+        env:
+          V: ${{ steps.version.outputs.v }}
+        run: |
+          git clone --quiet --depth 1 --branch "v$V" "https://github.com/$ORIGINAL" quelle
+          holen() { # <Repository> <Commit>
+            [[ "$2" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Kein Commit für $1 gefunden"; exit 1; }
+            git init --quiet "$1"
+            git -C "$1" fetch --quiet --depth 1 "https://github.com/storytold/$1" "$2"
+            git -C "$1" checkout --quiet FETCH_HEAD
+          }
+          holen craft-fonts "$(sed -n 's/^ *craft-fonts-ref: *\([0-9a-f]*\).*/\1/p' quelle/.github/workflows/release.yml | head -1)"
+          holen craft-i18n "$(tr -d '[:space:]' <quelle/craft-i18n.rev)"
+
+      - name: Korrekturen einspielen
+        if: steps.original.outputs.geht == 'nein'
+        working-directory: quelle
+        run: |
+          rustup update --no-self-update stable
+          ../patches/anwenden.sh "$GITHUB_WORKSPACE/patches"
+          git diff --stat
+
+      - name: Bauen
+        if: steps.original.outputs.geht == 'nein'
+        working-directory: quelle
+        env:
+          CARGO_INCREMENTAL: 0
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+          PDFCRAFT_BUILD_CHANNEL: stable
+          PDFCRAFT_REQUIRE_WINRES: 1
+          CRAFT_FONTS_REQUIRED: 1
+          CRAFT_I18N_REQUIRED: 1
+        run: |
+          export CRAFT_FONTS_DIR="$GITHUB_WORKSPACE\\craft-fonts" CRAFT_I18N_DIR="$GITHUB_WORKSPACE\\craft-i18n"
+          PDFCRAFT_BUILD_SHA=$(git rev-parse HEAD) PDFCRAFT_BUILD_DATE=$(date -u +%F)
+          export PDFCRAFT_BUILD_SHA PDFCRAFT_BUILD_DATE
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --release --locked -p pdfcraft -p pdfcraft-cli --target x86_64-pc-windows-msvc
+
+      - name: Prüfen und packen
+        if: steps.original.outputs.geht == 'nein'
+        env:
+          V: ${{ steps.version.outputs.v }}
+        run: |
+          bin=quelle/target/x86_64-pc-windows-msvc/release
+          "$bin/pdfcraft-cli.exe" --version
+          geht=$(python pruefung/pruefe.py "$bin/pdfcraft-cli.exe" | tr -d '\r')
+          [ "$geht" = ja ] || { echo "::error::Das Bearbeiten geht in diesem Bau nicht. Es wird nichts veröffentlicht."; exit 1; }
+          mkdir -p paket/Lizenzen
+          cp "$bin/pdfcraft.exe" "$bin/pdfcraft-cli.exe" paket/
+          cp quelle/LICENSE-MIT quelle/LICENSE-APACHE quelle/NOTICE quelle/ATTRIBUTION.md paket/Lizenzen/
+          for ofl in craft-fonts/fonts/*/OFL.txt; do cp "$ofl" "paket/Lizenzen/OFL-$(basename "$(dirname "$ofl")").txt"; done
+          (cd paket && 7z a -tzip "../PdfCraft-$V-eigene-Version.zip" . >/dev/null)
+
+      - name: Veröffentlichen
+        if: steps.original.outputs.geht == 'nein'
+        env:
+          V: ${{ steps.version.outputs.v }}
+        run: |
+          cat >notiz.md <<TEXT
+          Inoffizieller Bau von PdfCraft $V mit eigenen Korrekturen, nicht vom PdfCraft-Team und nicht signiert.
+
+          1. Installier zuerst das offizielle PdfCraft $V, falls es noch nicht drauf ist: https://github.com/$ORIGINAL/releases/tag/v$V
+          2. Schließ PdfCraft und entpack \`PdfCraft-$V-eigene-Version.zip\`.
+          3. Benenne in \`C:\\Program Files\\ArtCraft\\PdfCraft\` die Datei \`pdfcraft.exe\` in \`pdfcraft-original.exe\` um.
+          4. Kopier den entpackten Inhalt dort hinein.
+
+          Zurück zum Original: \`pdfcraft.exe\` löschen und \`pdfcraft-original.exe\` wieder in \`pdfcraft.exe\` umbenennen.
+          TEXT
+          zip="PdfCraft-$V-eigene-Version.zip"
+          if gh release view "pdfcraft-$V" -R "$FORK" >/dev/null 2>&1; then
+            gh release upload "pdfcraft-$V" "$zip" -R "$FORK" --clobber
+            gh release edit "pdfcraft-$V" -R "$FORK" --title "PdfCraft $V, eigene Version" --notes-file notiz.md
+          else
+            gh release create "pdfcraft-$V" "$zip" -R "$FORK" --target "$GITHUB_SHA" --title "PdfCraft $V, eigene Version" --notes-file notiz.md
+          fi
